@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent.parent
+lock = root / "STRUCTURE.lock"
+
+if not lock.exists():
+    print("STRUCTURE GUARD: STRUCTURE.lock is missing.")
+    sys.exit(1)
+
+expected = {
+    line.strip()
+    for line in lock.read_text().splitlines()
+    if line.strip() and not line.startswith("#")
+}
+
+generated = {
+    ".git", "target", "node_modules", ".dart_tool",
+    "build", "dist", "coverage", ".venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "gen"
+}
+
+actual = set()
+for path in root.rglob("*"):
+    if not path.is_dir():
+        continue
+    relative = path.relative_to(root)
+    parts = relative.parts
+    if any(part in generated for part in parts):
+        continue
+    actual.add(relative.as_posix())
+
+missing = sorted(expected - actual)
+unexpected = sorted(actual - expected)
+
+if missing or unexpected:
+    print("STRUCTURE GUARD: repository directory structure changed.")
+    if missing:
+        print("Missing directories:")
+        for item in missing:
+            print("  -", item)
+    if unexpected:
+        print("Unexpected directories:")
+        for item in unexpected:
+            print("  +", item)
+    print("Restore the frozen structure or explicitly revise the architecture.")
+    sys.exit(1)
+
+print("STRUCTURE GUARD: directory structure verified.")
