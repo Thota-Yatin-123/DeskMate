@@ -4,6 +4,7 @@ apps
 apps/desktop
 apps/desktop/src
 apps/desktop/src-tauri
+apps/desktop/src-tauri/capabilities
 apps/desktop/src-tauri/src
 apps/desktop/src/services
 apps/desktop/src/state
