@@ -32,6 +32,7 @@ contracts/events
 contracts/schemas
 crates
 crates/ai-engine
+crates/ai-engine/examples
 crates/ai-engine/src
 crates/assistant-core
 crates/assistant-core/src

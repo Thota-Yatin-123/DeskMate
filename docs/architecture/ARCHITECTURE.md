@@ -47,6 +47,19 @@ The laptop may use larger local models and advanced agent workflows.
 Hardware must minimize RAM, storage, background processes and power.
 Simple commands should use deterministic execution instead of LLM inference.
 
+## Rust AI engine examples
+
+The AI engine may contain Cargo example targets under
+`crates/ai-engine/examples` for local benchmarking and model evaluation.
+These are maintained source files and are part of the frozen repository
+structure.
+
+## Generated runtime output
+
+Runtime logs are written under the repository-root `logs/` directory.
+They are generated output, are Git-ignored, and are excluded from structural
+validation. They must not become architectural source directories.
+
 ## Frozen structure
 
 See the repository-root `STRUCTURE.lock`.

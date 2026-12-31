@@ -2,9 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::mpsc::{self, Receiver, TryRecvError, TrySendError};
+pub mod playback;
 
-use anyhow::{Context, Result, anyhow};
+pub mod tts;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError, TrySendError},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -19,6 +27,7 @@ pub struct AudioCapture {
     _stream: cpal::Stream,
     receiver: Receiver<Vec<f32>>,
     sample_rate: u32,
+    capture_failed: Arc<AtomicBool>,
 }
 
 impl AudioCapture {
@@ -35,9 +44,24 @@ impl AudioCapture {
             .context("Could not read the microphone's default configuration")?;
 
         let sample_format = supported_config.sample_format();
+
+        ensure!(
+            matches!(
+                sample_format,
+                cpal::SampleFormat::F32
+                    | cpal::SampleFormat::F64
+                    | cpal::SampleFormat::I16
+                    | cpal::SampleFormat::U16
+                    | cpal::SampleFormat::I32
+                    | cpal::SampleFormat::U32
+            ),
+            "Unsupported microphone sample format: {sample_format:?}"
+        );
+
         let config: cpal::StreamConfig = supported_config.into();
 
         let sample_rate = config.sample_rate;
+        ensure!(sample_rate > 0, "Microphone reported an invalid sample rate");
         let channels = config.channels as usize;
 
         if channels == 0 {
@@ -47,7 +71,10 @@ impl AudioCapture {
         // Bounded queue: audio capture must never wait for transcription.
         let (sender, receiver) = mpsc::sync_channel::<Vec<f32>>(32);
 
-        let error_sender = sender.clone();
+        // The real-time audio callback only updates an atomic flag.
+        // It never blocks waiting for the consumer.
+        let capture_failed = Arc::new(AtomicBool::new(false));
+        let error_flag = Arc::clone(&capture_failed);
 
         let stream = device
             .build_input_stream_raw(
@@ -95,7 +122,7 @@ impl AudioCapture {
                 },
                 move |error| {
                     tracing::error!("Microphone stream error: {error}");
-                    let _ = error_sender.try_send(Vec::new());
+                    error_flag.store(true, Ordering::Release);
                 },
                 None,
             )
@@ -111,7 +138,7 @@ impl AudioCapture {
             "Microphone capture started"
         );
 
-        Ok(Self { _stream: stream, receiver, sample_rate })
+        Ok(Self { _stream: stream, receiver, sample_rate, capture_failed })
     }
 
     /// Returns the microphone's native sample rate.
@@ -120,10 +147,19 @@ impl AudioCapture {
     }
 
     /// Retrieves the next available mono audio chunk without blocking.
-    pub fn try_read_chunk(&self) -> Option<Vec<f32>> {
+    pub fn try_read_chunk(&self) -> Result<Option<Vec<f32>>> {
+        if self.capture_failed.load(Ordering::Acquire) {
+            return Err(anyhow!(
+                "Microphone input stream failed; see logs for the underlying device error"
+            ));
+        }
+
         match self.receiver.try_recv() {
-            Ok(samples) if !samples.is_empty() => Some(samples),
-            Ok(_) | Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+            Ok(samples) if !samples.is_empty() => Ok(Some(samples)),
+            Ok(_) | Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                Err(anyhow!("Microphone audio channel disconnected"))
+            }
         }
     }
 }
@@ -266,7 +302,7 @@ mod microphone_tests {
 
     #[test]
     #[ignore = "Requires microphone access"]
-    fn test_live_speech_detection() {
+    fn test_live_speech_detection() -> anyhow::Result<()> {
         let model_path = std::env::var("DESKMATE_VAD_MODEL")
             .expect("Set DESKMATE_VAD_MODEL to the Silero ONNX model path");
 
@@ -284,7 +320,7 @@ mod microphone_tests {
         let mut speech_segments = 0usize;
 
         while start.elapsed() < Duration::from_secs(15) {
-            if let Some(input) = capture.try_read_chunk() {
+            if let Some(input) = capture.try_read_chunk()? {
                 total_samples += input.len();
 
                 let output = resampler.push(&input).expect("Resampling failed");
@@ -333,6 +369,7 @@ mod microphone_tests {
         println!("Detected segments: {speech_segments}");
 
         assert!(total_samples > 0, "No microphone samples captured");
+        Ok(())
     }
 }
 
@@ -876,7 +913,7 @@ mod live_transcription_tests {
 
     #[test]
     #[ignore = "Requires microphone access and both local speech models"]
-    fn transcribes_live_speech() {
+    fn transcribes_live_speech() -> anyhow::Result<()> {
         let vad_path = std::env::var("DESKMATE_VAD_MODEL").expect("Set DESKMATE_VAD_MODEL");
         let whisper_path =
             std::env::var("DESKMATE_WHISPER_MODEL").expect("Set DESKMATE_WHISPER_MODEL");
@@ -900,7 +937,7 @@ mod live_transcription_tests {
         let start = Instant::now();
 
         while start.elapsed() < Duration::from_secs(30) {
-            if let Some(chunk) = capture.try_read_chunk() {
+            if let Some(chunk) = capture.try_read_chunk()? {
                 let samples = resampler.push(&chunk).expect("Resampling failed");
 
                 for update in transcriber.push_with_updates(&samples).expect("Transcription failed")
@@ -930,5 +967,6 @@ mod live_transcription_tests {
 
         println!("========================================");
         println!("Capture and transcription test completed.");
+        Ok(())
     }
 }

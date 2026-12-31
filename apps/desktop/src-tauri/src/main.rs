@@ -178,9 +178,16 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
     tracing::info!("Wake-word listening started");
 
     while running.load(Ordering::Acquire) {
-        let Some(chunk) = capture.try_read_chunk() else {
-            thread::sleep(Duration::from_millis(5));
-            continue;
+        let chunk = match capture.try_read_chunk() {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(error) => {
+                tracing::error!("Microphone capture failed: {error:#}");
+                return Err(format!("Microphone capture failed: {error:#}"));
+            }
         };
 
         let samples = resampler
