@@ -20,7 +20,7 @@
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": false,
-        "visible": true,
+        "visible": false,
         "focus": false,
         "shadow": false
       }

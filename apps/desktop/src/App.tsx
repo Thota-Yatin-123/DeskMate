@@ -20,7 +20,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [listenersReady, setListenersReady] = useState(false);
 
-  const isListening = status === "listening" || status === "loading";
+  const isListening = status === "listening" || status === "loading" || status === "wake_listening";
 
   useEffect(() => {
     let cancelled = false;
@@ -52,6 +52,11 @@ function App() {
       unlistenUpdates = updates;
       unlistenStatus = status;
       setListenersReady(true);
+
+      invoke("start_wake_listener").catch((cause) => {
+        setError(String(cause));
+        setStatus("error");
+      });
     }).catch((cause) => {
       if (!cancelled) {
         setError(`Could not register speech event listeners: ${String(cause)}`);
@@ -77,7 +82,7 @@ function App() {
         setFinalized([]);
         setInterim("");
         setStatus("loading");
-        await invoke("start_listening");
+        await invoke("start_wake_listener");
       }
     } catch (cause) {
       setError(String(cause));
@@ -90,8 +95,9 @@ function App() {
   const statusLabel =
     status === "loading" ? "LOADING MODELS" :
     status === "listening" ? "LISTENING" :
+    status === "wake_listening" ? "WAITING FOR HEY DOTS" :
     status === "error" ? "ERROR" :
-    status === "stopped" ? "READY" : status.toUpperCase();
+    status === "stopped" ? "STOPPED" : status.toUpperCase();
 
   return (
     <main style={styles.shell}>
@@ -118,9 +124,11 @@ function App() {
             <span style={styles.placeholder}>
               {status === "listening"
                 ? "Listening for speech..."
-                : status === "loading"
-                  ? "Initializing speech recognition..."
-                  : "Ready when you are."}
+                : status === "wake_listening"
+                  ? "Say Hey Dots to begin."
+                  : status === "loading"
+                    ? "Initializing local speech models..."
+                    : "Ready when you are."}
             </span>
           )}
 
@@ -147,7 +155,7 @@ function App() {
             opacity: busy || !listenersReady ? 0.55 : 1,
           }}
         >
-          {isListening ? "STOP" : "START LISTENING"}
+          {isListening ? "STOP" : "START WAKE LISTENING"}
         </button>
       </section>
     </main>

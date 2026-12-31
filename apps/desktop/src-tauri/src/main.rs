@@ -7,12 +7,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 
-use deskmate_voice_engine::{AudioCapture, AudioResampler, LiveTranscriber};
+use deskmate_voice_engine::{AudioCapture, AudioResampler, KeywordDetector, LiveTranscriber};
 
 #[cfg(target_os = "macos")]
 mod macos_panel {
@@ -78,7 +78,7 @@ fn emit_update(app: &AppHandle, text: &str, is_final: bool) {
 }
 
 #[tauri::command]
-fn start_listening(app: AppHandle, state: State<'_, SpeechState>) -> Result<(), String> {
+fn start_wake_listener(app: AppHandle, state: State<'_, SpeechState>) -> Result<(), String> {
     let mut worker = state.worker.lock().map_err(|error| error.to_string())?;
 
     if state.running.load(Ordering::Acquire) {
@@ -96,14 +96,17 @@ fn start_listening(app: AppHandle, state: State<'_, SpeechState>) -> Result<(), 
     *worker = Some(thread::spawn(move || {
         emit_status(&app, "loading", None);
 
-        let result = run_speech_loop(&app, &running);
+        let result = run_wake_loop(&app, &running);
 
         running.store(false, Ordering::Release);
 
         match result {
             Ok(()) => emit_status(&app, "stopped", None),
             Err(error) => {
-                tracing::error!("Speech recognition stopped: {error}");
+                tracing::error!("Wake listener stopped: {error}");
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                }
                 emit_status(&app, "error", Some(&error));
             }
         }
@@ -118,11 +121,18 @@ fn stop_listening(state: State<'_, SpeechState>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_speech_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), String> {
+fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), String> {
+    const SILENCE_TIMEOUT: Duration = Duration::from_secs(10);
+
     let home = PathBuf::from(
         std::env::var("HOME")
             .map_err(|error| format!("Could not determine home directory: {error}"))?,
     );
+
+    let kws_path =
+        std::env::var_os("DESKMATE_KWS_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|| {
+            home.join("Developer/DeskMate-Assets/kws/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20")
+        });
 
     let vad_path = std::env::var_os("DESKMATE_VAD_MODEL")
         .map(PathBuf::from)
@@ -132,59 +142,111 @@ fn run_speech_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Str
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("Developer/DeskMate-Assets/whisper/ggml-base.en-q5_1.bin"));
 
-    if !vad_path.is_file() {
-        return Err(format!("VAD model not found: {}", vad_path.display()));
-    }
-
-    if !whisper_path.is_file() {
-        return Err(format!("Whisper model not found: {}", whisper_path.display()));
-    }
+    // Load all models before opening the microphone.
+    // This avoids losing audio while Whisper initializes after wake detection.
+    let mut detector = KeywordDetector::new(&kws_path)
+        .map_err(|error| format!("Could not initialize wake-word detector: {error:#}"))?;
 
     let mut transcriber = LiveTranscriber::new(&vad_path, &whisper_path)
         .map_err(|error| format!("Could not initialize speech models: {error:#}"))?;
 
-    // A stop request during model loading must not open the microphone.
     if !running.load(Ordering::Acquire) {
         return Ok(());
     }
 
+    // One microphone stream is shared by both listening modes.
     let capture =
         AudioCapture::start().map_err(|error| format!("Could not start microphone: {error:#}"))?;
-
-    // Also check after opening the device to handle a concurrent stop.
-    if !running.load(Ordering::Acquire) {
-        return Ok(());
-    }
 
     let mut resampler = AudioResampler::new(capture.sample_rate())
         .map_err(|error| format!("Could not initialize resampler: {error:#}"))?;
 
-    emit_status(app, "listening", None);
+    if !running.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "DeskMate main window was not found".to_owned())?;
+
+    let _ = window.hide();
+
+    let mut active = false;
+    let mut last_speech_at = Instant::now();
+
+    emit_status(app, "wake_listening", None);
+    tracing::info!("Wake-word listening started");
 
     while running.load(Ordering::Acquire) {
-        if let Some(chunk) = capture.try_read_chunk() {
-            let samples = resampler
-                .push(&chunk)
-                .map_err(|error| format!("Audio resampling failed: {error:#}"))?;
-
-            let updates = transcriber
-                .push_with_updates(&samples)
-                .map_err(|error| format!("Transcription failed: {error:#}"))?;
-
-            for update in updates {
-                emit_update(app, &update.text, update.is_final);
-            }
-        } else {
+        let Some(chunk) = capture.try_read_chunk() else {
             thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+
+        let samples = resampler
+            .push(&chunk)
+            .map_err(|error| format!("Audio resampling failed: {error:#}"))?;
+
+        if samples.is_empty() {
+            continue;
+        }
+
+        if !active {
+            if detector.push(&samples) {
+                tracing::info!("Wake word detected");
+
+                transcriber.reset();
+                active = true;
+                last_speech_at = Instant::now();
+
+                window
+                    .show()
+                    .map_err(|error| format!("Could not show DeskMate window: {error}"))?;
+
+                emit_status(app, "listening", None);
+            }
+
+            continue;
+        }
+
+        let updates = transcriber
+            .push_with_updates(&samples)
+            .map_err(|error| format!("Transcription failed: {error:#}"))?;
+
+        for update in updates {
+            emit_update(app, &update.text, update.is_final);
+        }
+
+        if transcriber.is_speech_active() {
+            last_speech_at = Instant::now();
+        }
+
+        if last_speech_at.elapsed() >= SILENCE_TIMEOUT {
+            tracing::info!("Speech inactivity timeout; returning to wake-word listening");
+
+            let final_transcripts = transcriber
+                .finish()
+                .map_err(|error| format!("Could not finalize transcription: {error:#}"))?;
+
+            for transcript in final_transcripts {
+                emit_update(app, &transcript, true);
+            }
+
+            transcriber.reset();
+            active = false;
+
+            window.hide().map_err(|error| format!("Could not hide DeskMate window: {error}"))?;
+
+            emit_status(app, "wake_listening", None);
         }
     }
 
-    // Flush the resampler so the final captured samples are not discarded.
+    // Flush buffered audio before finalizing a manually stopped session.
     let remaining = resampler
         .finish()
         .map_err(|error| format!("Could not flush audio resampler: {error:#}"))?;
 
-    if !remaining.is_empty() {
+    if active && !remaining.is_empty() {
         let updates = transcriber
             .push_with_updates(&remaining)
             .map_err(|error| format!("Final transcription update failed: {error:#}"))?;
@@ -194,13 +256,14 @@ fn run_speech_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Str
         }
     }
 
-    // Flush any speech segment still held by the VAD.
-    let final_transcripts = transcriber
-        .finish()
-        .map_err(|error| format!("Could not finalize transcription: {error:#}"))?;
-
-    for transcript in final_transcripts {
-        emit_update(app, &transcript, true);
+    // Preserve any remaining transcript if the user manually stops listening.
+    if active {
+        for transcript in transcriber
+            .finish()
+            .map_err(|error| format!("Could not finalize transcription: {error:#}"))?
+        {
+            emit_update(app, &transcript, true);
+        }
     }
 
     Ok(())
@@ -221,7 +284,7 @@ fn main() {
 
     builder
         .manage(SpeechState::default())
-        .invoke_handler(tauri::generate_handler![start_listening, stop_listening])
+        .invoke_handler(tauri::generate_handler![start_wake_listener, stop_listening])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             {

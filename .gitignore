@@ -20,3 +20,6 @@ __pycache__/
 
 # Tauri-generated schemas
 apps/desktop/src-tauri/gen/
+
+# Runtime logs
+/logs/
