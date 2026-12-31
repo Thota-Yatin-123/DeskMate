@@ -8,7 +8,7 @@ pub mod tts;
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver, TryRecvError, TrySendError},
 };
 
@@ -27,7 +27,8 @@ pub struct AudioCapture {
     _stream: cpal::Stream,
     receiver: Receiver<Vec<f32>>,
     sample_rate: u32,
-    capture_failed: Arc<AtomicBool>,
+    last_chunk_ms: Arc<AtomicU64>,
+    started_at: std::time::Instant,
 }
 
 impl AudioCapture {
@@ -58,7 +59,10 @@ impl AudioCapture {
             "Unsupported microphone sample format: {sample_format:?}"
         );
 
-        let config: cpal::StreamConfig = supported_config.into();
+        let mut config: cpal::StreamConfig = supported_config.into();
+
+        // Give CoreAudio additional scheduling headroom.
+        config.buffer_size = cpal::BufferSize::Fixed(1024);
 
         let sample_rate = config.sample_rate;
         ensure!(sample_rate > 0, "Microphone reported an invalid sample rate");
@@ -68,13 +72,14 @@ impl AudioCapture {
             return Err(anyhow!("Microphone reported zero audio channels"));
         }
 
-        // Bounded queue: audio capture must never wait for transcription.
-        let (sender, receiver) = mpsc::sync_channel::<Vec<f32>>(32);
+        // A larger bounded queue absorbs short transcription delays.
+        let (sender, receiver) = mpsc::sync_channel::<Vec<f32>>(64);
 
-        // The real-time audio callback only updates an atomic flag.
-        // It never blocks waiting for the consumer.
-        let capture_failed = Arc::new(AtomicBool::new(false));
-        let error_flag = Arc::clone(&capture_failed);
+        // The callback never waits for the consumer.
+        let last_chunk_ms = Arc::new(AtomicU64::new(0));
+        let callback_last_chunk_ms = Arc::clone(&last_chunk_ms);
+        let started_at = std::time::Instant::now();
+        let callback_started_at = started_at;
 
         let stream = device
             .build_input_stream_raw(
@@ -82,9 +87,13 @@ impl AudioCapture {
                 sample_format,
                 move |data: &cpal::Data, _| {
                     let mono = match sample_format {
-                        cpal::SampleFormat::F32 => {
-                            data.as_slice::<f32>().map(|samples| downmix(samples, channels, |v| v))
-                        }
+                        cpal::SampleFormat::F32 => data.as_slice::<f32>().map(|samples| {
+                            if channels == 1 {
+                                samples.to_vec()
+                            } else {
+                                downmix(samples, channels, |v| v)
+                            }
+                        }),
 
                         cpal::SampleFormat::F64 => data
                             .as_slice::<f64>()
@@ -113,6 +122,11 @@ impl AudioCapture {
 
                     if let Some(samples) = mono {
                         if !samples.is_empty() {
+                            callback_last_chunk_ms.store(
+                                callback_started_at.elapsed().as_millis() as u64,
+                                Ordering::Release,
+                            );
+
                             match sender.try_send(samples) {
                                 Ok(()) | Err(TrySendError::Full(_)) => {}
                                 Err(TrySendError::Disconnected(_)) => {}
@@ -121,8 +135,10 @@ impl AudioCapture {
                     }
                 },
                 move |error| {
-                    tracing::error!("Microphone stream error: {error}");
-                    error_flag.store(true, Ordering::Release);
+                    // CoreAudio can report transient buffer errors while
+                    // keeping the input stream alive. The watchdog below
+                    // detects an actually stalled stream.
+                    tracing::warn!("Recoverable microphone stream error: {error}");
                 },
                 None,
             )
@@ -135,10 +151,11 @@ impl AudioCapture {
             sample_rate,
             channels,
             ?sample_format,
+            buffer_size = ?config.buffer_size,
             "Microphone capture started"
         );
 
-        Ok(Self { _stream: stream, receiver, sample_rate, capture_failed })
+        Ok(Self { _stream: stream, receiver, sample_rate, last_chunk_ms, started_at })
     }
 
     /// Returns the microphone's native sample rate.
@@ -148,9 +165,14 @@ impl AudioCapture {
 
     /// Retrieves the next available mono audio chunk without blocking.
     pub fn try_read_chunk(&self) -> Result<Option<Vec<f32>>> {
-        if self.capture_failed.load(Ordering::Acquire) {
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let last_chunk_ms = self.last_chunk_ms.load(Ordering::Acquire);
+
+        if elapsed_ms > 3000
+            && (last_chunk_ms == 0 || elapsed_ms.saturating_sub(last_chunk_ms) > 3000)
+        {
             return Err(anyhow!(
-                "Microphone input stream failed; see logs for the underlying device error"
+                "Microphone stream stopped delivering audio for more than 3 seconds"
             ));
         }
 
@@ -497,6 +519,11 @@ impl KeywordDetector {
         }
 
         false
+    }
+
+    /// Clears the streaming keyword state before listening resumes.
+    pub fn reset(&mut self) {
+        self.spotter.reset(&self.stream);
     }
 }
 
@@ -892,15 +919,11 @@ impl LiveTranscriber {
             self.audio_start_sample = discard_before;
         }
 
-        // Hard memory limit: 32 seconds of 16 kHz mono audio.
-        const MAX_BUFFER_SAMPLES: usize = 16_000 * 32;
-
-        if self.audio.len() > MAX_BUFFER_SAMPLES {
-            let excess = self.audio.len() - MAX_BUFFER_SAMPLES;
-            self.audio.drain(..excess);
-            self.audio_start_sample += excess as u64;
-        }
-
+        // Retain audio until VAD finalizes its speech segment.
+        // A fixed-duration trim here can discard the beginning of a long
+        // utterance while Silero is still considering it active.
+        //
+        // Mono 16 kHz float audio uses approximately 3.84 MB per minute.
         Ok(transcripts)
     }
 }

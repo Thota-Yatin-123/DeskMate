@@ -12,7 +12,12 @@ use std::{
 
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
 
-use deskmate_voice_engine::{AudioCapture, AudioResampler, KeywordDetector, LiveTranscriber};
+use deskmate_ai_engine::{ChatMessage, ChatRequest, OllamaClient, OllamaConfig};
+use deskmate_voice_engine::{
+    AudioCapture, AudioResampler, KeywordDetector, LiveTranscriber, playback::AudioPlayback,
+    tts::SpeechSynthesizer,
+};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[cfg(target_os = "macos")]
 mod macos_panel {
@@ -51,9 +56,25 @@ mod macos_panel {
     }
 }
 
+struct AiState {
+    client: OllamaClient,
+    history: Arc<AsyncMutex<Vec<ChatMessage>>>,
+}
+
+enum TtsCommand {
+    Speak(String),
+    Finish,
+}
+
+struct TtsState {
+    sender: std::sync::mpsc::Sender<TtsCommand>,
+    assistant_busy: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct SpeechState {
     running: Arc<AtomicBool>,
+    assistant_busy: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -77,6 +98,246 @@ fn emit_update(app: &AppHandle, text: &str, is_final: bool) {
     );
 }
 
+fn finish_assistant_turn(app: &AppHandle, assistant_busy: &AtomicBool) {
+    let running = app.state::<SpeechState>().running.load(Ordering::Acquire);
+
+    // Keep the panel visible. The wake loop will enter its 10-second
+    // follow-up listening window as soon as playback is finished.
+    emit_status(app, if running { "listening" } else { "stopped" }, None);
+
+    assistant_busy.store(false, Ordering::Release);
+}
+
+/// Extract complete sentences from the streaming response buffer.
+/// Long sentences are split at a nearby word boundary to avoid excessive delay.
+fn take_speech_chunks(buffer: &mut String, flush: bool) -> Vec<String> {
+    let mut chunks = Vec::new();
+
+    loop {
+        let mut boundary = None;
+        let mut chars = buffer.char_indices().peekable();
+
+        while let Some((index, character)) = chars.next() {
+            let end = index + character.len_utf8();
+            let next = chars.peek().map(|(_, next)| *next);
+
+            if character == '\n'
+                || (matches!(character, '.' | '!' | '?')
+                    && next.map(|c| c.is_whitespace()).unwrap_or(flush))
+            {
+                boundary = Some(end);
+                break;
+            }
+        }
+
+        // Prevent an unusually long sentence from delaying speech indefinitely.
+        if boundary.is_none() && buffer.chars().count() >= 240 {
+            boundary = buffer
+                .char_indices()
+                .take_while(|(index, _)| *index <= 220)
+                .filter(|(_, character)| character.is_whitespace())
+                .map(|(index, character)| index + character.len_utf8())
+                .last();
+        }
+
+        let Some(end) = boundary else {
+            if flush && !buffer.trim().is_empty() {
+                chunks.push(buffer.trim().to_owned());
+                buffer.clear();
+            }
+            break;
+        };
+
+        let chunk = buffer[..end].trim().to_owned();
+        buffer.drain(..end);
+
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+    }
+
+    chunks
+}
+
+/// Convert a Markdown-capable response into natural plain text for Piper.
+/// The original response remains untouched for the UI and chat history.
+fn clean_speech_text(input: &str) -> String {
+    let mut text = input.to_owned();
+
+    // Convert Markdown links to their visible labels.
+    while let Some(open) = text.find('[') {
+        let Some(link_start) = text[open..].find("](").map(|i| open + i) else {
+            break;
+        };
+        let Some(close) = text[link_start + 2..].find(')').map(|i| link_start + 2 + i) else {
+            break;
+        };
+
+        let label = text[open + 1..link_start].to_owned();
+        text.replace_range(open..=close, &label);
+    }
+
+    let mut lines = Vec::new();
+
+    for line in text.lines() {
+        let mut line = line.trim();
+
+        // Remove Markdown headings.
+        while line.starts_with('#') {
+            line = &line[1..];
+        }
+        line = line.trim_start();
+
+        // Remove common list prefixes.
+        for prefix in ["- ", "* ", "+ ", "> "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest;
+                break;
+            }
+        }
+
+        // Remove numbered-list prefixes such as "1. " or "2) ".
+        let digit_count = line.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digit_count > 0 {
+            let rest = &line[digit_count..];
+            if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+                line = rest;
+            }
+        }
+
+        lines.push(line);
+    }
+
+    text = lines.join(" ");
+
+    // Remove inline formatting markers without removing their contents.
+    for marker in ["**", "__", "~~", "`", "*", "_"] {
+        text = text.replace(marker, "");
+    }
+
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn submit_transcript(app: &AppHandle, transcript: &str) {
+    let transcript = transcript.trim().to_owned();
+
+    if transcript.is_empty() {
+        return;
+    }
+
+    let tts_state = app.state::<TtsState>();
+    let assistant_busy = Arc::clone(&tts_state.assistant_busy);
+
+    // Prevent multiple final transcription updates from starting parallel turns.
+    if assistant_busy.swap(true, Ordering::AcqRel) {
+        tracing::warn!("Ignoring duplicate transcript while assistant is busy");
+        return;
+    }
+
+    let state = app.state::<AiState>();
+    let client = state.client.clone();
+    let history = Arc::clone(&state.history);
+    let tts_sender = tts_state.sender.clone();
+    let app = app.clone();
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+    }
+
+    emit_status(&app, "thinking", None);
+
+    tauri::async_runtime::spawn(async move {
+        let mut history = history.lock().await;
+
+        if history.is_empty() {
+            history.push(ChatMessage::system(
+                "You are Dots, DeskMate's local voice assistant. \
+                 Speak like a natural, helpful person having a conversation. \
+                 Use clear, everyday English and complete sentences. \
+                 Keep answers concise unless the user asks for detail. \
+                 Output plain text suitable for being spoken aloud. \
+                 Never use Markdown, bold, italics, asterisks, hashtags, backticks, \
+                 tables, code fences, or decorative formatting. \
+                 Avoid bullet lists; explain things naturally in sentences. \
+                 Do not announce that you are an AI or describe your response format. \
+                 Do not include stage directions or pronunciation instructions.",
+            ));
+        }
+
+        history.push(ChatMessage::user(transcript));
+
+        let request = ChatRequest::new("qwen3:1.7b", history.clone());
+        let mut response = String::new();
+        let mut speech_buffer = String::new();
+        let mut queue_failed = false;
+
+        // Ollama generation and Piper playback now run concurrently.
+        let result = client
+            .chat_stream(&request, |token| {
+                response.push_str(token);
+                speech_buffer.push_str(token);
+
+                let _ = app.emit("assistant-token", serde_json::json!({ "token": token }));
+
+                if !queue_failed {
+                    for sentence in take_speech_chunks(&mut speech_buffer, false) {
+                        let spoken = clean_speech_text(&sentence);
+                        if !spoken.is_empty() && tts_sender.send(TtsCommand::Speak(spoken)).is_err()
+                        {
+                            queue_failed = true;
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+
+        match result {
+            Ok(_) => {
+                history.push(ChatMessage::assistant(response.clone()));
+
+                let _ = app.emit("assistant-complete", serde_json::json!({ "text": response }));
+            }
+            Err(error) => {
+                tracing::error!("AI generation failed: {error:#}");
+                history.pop();
+
+                let _ =
+                    app.emit("assistant-error", serde_json::json!({ "error": error.to_string() }));
+            }
+        }
+
+        // Speak any remaining text, including a final sentence without punctuation.
+        if !queue_failed {
+            for sentence in take_speech_chunks(&mut speech_buffer, true) {
+                let spoken = clean_speech_text(&sentence);
+                if !spoken.is_empty() && tts_sender.send(TtsCommand::Speak(spoken)).is_err() {
+                    queue_failed = true;
+                    break;
+                }
+            }
+        }
+
+        // Finish is queued AFTER every speech chunk. The worker only clears
+        // assistant_busy after the final chunk has finished playing.
+        if !queue_failed {
+            if let Err(error) = tts_sender.send(TtsCommand::Finish) {
+                tracing::error!("Could not finish the speech queue: {error}");
+                finish_assistant_turn(&app, &assistant_busy);
+            }
+        } else {
+            tracing::error!("Speech worker disconnected during generation");
+            let _ = app.emit(
+                "assistant-error",
+                serde_json::json!({
+                    "error": "The speech worker disconnected while generating the response."
+                }),
+            );
+            finish_assistant_turn(&app, &assistant_busy);
+        }
+    });
+}
+
 #[tauri::command]
 fn start_wake_listener(app: AppHandle, state: State<'_, SpeechState>) -> Result<(), String> {
     let mut worker = state.worker.lock().map_err(|error| error.to_string())?;
@@ -92,11 +353,12 @@ fn start_wake_listener(app: AppHandle, state: State<'_, SpeechState>) -> Result<
     state.running.store(true, Ordering::Release);
 
     let running = Arc::clone(&state.running);
+    let assistant_busy = Arc::clone(&state.assistant_busy);
 
     *worker = Some(thread::spawn(move || {
         emit_status(&app, "loading", None);
 
-        let result = run_wake_loop(&app, &running);
+        let result = run_wake_loop(&app, &running, &assistant_busy);
 
         running.store(false, Ordering::Release);
 
@@ -121,8 +383,13 @@ fn stop_listening(state: State<'_, SpeechState>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), String> {
-    const SILENCE_TIMEOUT: Duration = Duration::from_secs(10);
+fn run_wake_loop(
+    app: &AppHandle,
+    running: &Arc<AtomicBool>,
+    assistant_busy: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    const SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
+    const SPEECH_START_TIMEOUT: Duration = Duration::from_secs(10);
 
     let home = PathBuf::from(
         std::env::var("HOME")
@@ -172,6 +439,9 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
     let _ = window.hide();
 
     let mut active = false;
+    let mut awaiting_speech = false;
+    let mut speech_start_deadline: Option<Instant> = None;
+    let mut was_assistant_busy = false;
     let mut last_speech_at = Instant::now();
 
     emit_status(app, "wake_listening", None);
@@ -198,12 +468,39 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
             continue;
         }
 
+        if assistant_busy.load(Ordering::Acquire) {
+            detector.reset();
+            transcriber.reset();
+            active = false;
+            was_assistant_busy = true;
+            continue;
+        }
+
+        // Discard the first chunk after playback. It may contain the tail
+        // of the assistant's voice or audio captured during the transition.
+        if was_assistant_busy {
+            detector.reset();
+            transcriber.reset();
+
+            // Give the user 10 seconds to begin a follow-up utterance.
+            active = true;
+            awaiting_speech = true;
+            speech_start_deadline = Some(Instant::now() + SPEECH_START_TIMEOUT);
+            last_speech_at = Instant::now();
+            was_assistant_busy = false;
+
+            emit_status(app, "listening", None);
+            continue;
+        }
+
         if !active {
             if detector.push(&samples) {
                 tracing::info!("Wake word detected");
 
                 transcriber.reset();
                 active = true;
+                awaiting_speech = true;
+                speech_start_deadline = Some(Instant::now() + SPEECH_START_TIMEOUT);
                 last_speech_at = Instant::now();
 
                 window
@@ -222,14 +519,32 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
 
         for update in updates {
             emit_update(app, &update.text, update.is_final);
+
+            if update.is_final {
+                submit_transcript(app, &update.text);
+            }
         }
 
         if transcriber.is_speech_active() {
+            if awaiting_speech {
+                tracing::info!("Speech detected; switching to normal silence detection");
+                awaiting_speech = false;
+                speech_start_deadline = None;
+            }
             last_speech_at = Instant::now();
         }
 
-        if last_speech_at.elapsed() >= SILENCE_TIMEOUT {
-            tracing::info!("Speech inactivity timeout; returning to wake-word listening");
+        let speech_start_expired = awaiting_speech
+            && speech_start_deadline.map(|deadline| Instant::now() >= deadline).unwrap_or(false);
+
+        let silence_expired = !awaiting_speech && last_speech_at.elapsed() >= SILENCE_TIMEOUT;
+
+        if speech_start_expired || silence_expired {
+            if speech_start_expired {
+                tracing::info!("No speech started within the listening window");
+            } else {
+                tracing::info!("Speech silence timeout reached");
+            }
 
             let final_transcripts = transcriber
                 .finish()
@@ -237,14 +552,27 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
 
             for transcript in final_transcripts {
                 emit_update(app, &transcript, true);
+                submit_transcript(app, &transcript);
             }
 
             transcriber.reset();
             active = false;
+            awaiting_speech = false;
+            speech_start_deadline = None;
 
-            window.hide().map_err(|error| format!("Could not hide DeskMate window: {error}"))?;
+            // If no transcript was submitted, the listening window expired.
+            // Hide the panel and return to wake-word detection.
+            if !assistant_busy.load(Ordering::Acquire) {
+                tracing::info!("Follow-up window expired; returning to wake-word listening");
 
-            emit_status(app, "wake_listening", None);
+                let _ = window.hide();
+                detector.reset();
+                emit_status(app, "wake_listening", None);
+            }
+
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
         }
     }
 
@@ -260,6 +588,10 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
 
         for update in updates {
             emit_update(app, &update.text, update.is_final);
+
+            if update.is_final {
+                submit_transcript(app, &update.text);
+            }
         }
     }
 
@@ -270,29 +602,133 @@ fn run_wake_loop(app: &AppHandle, running: &Arc<AtomicBool>) -> Result<(), Strin
             .map_err(|error| format!("Could not finalize transcription: {error:#}"))?
         {
             emit_update(app, &transcript, true);
+            submit_transcript(app, &transcript);
         }
     }
 
     Ok(())
 }
 
+fn run_tts_worker(
+    receiver: std::sync::mpsc::Receiver<TtsCommand>,
+    app: AppHandle,
+    assistant_busy: Arc<AtomicBool>,
+) {
+    let model_dir =
+        std::env::var_os("DESKMATE_TTS_MODEL").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join("Developer/DeskMate-Assets/tts/vits-piper-en_US-lessac-medium")
+        });
+
+    tracing::info!(
+        model_directory = %model_dir.display(),
+        "Loading local Piper speech model"
+    );
+
+    let synthesizer = match SpeechSynthesizer::new(&model_dir) {
+        Ok(synthesizer) => {
+            tracing::info!("Piper speech model ready");
+            Some(synthesizer)
+        }
+        Err(error) => {
+            tracing::error!("Could not initialize Piper: {error:#}");
+            None
+        }
+    };
+
+    let mut model_error_reported = false;
+
+    while let Ok(command) = receiver.recv() {
+        match command {
+            TtsCommand::Speak(text) => {
+                let Some(synthesizer) = synthesizer.as_ref() else {
+                    if !model_error_reported {
+                        let _ = app.emit(
+                            "assistant-error",
+                            serde_json::json!({
+                                "error": "Piper could not load its local voice model. Check the terminal logs."
+                            }),
+                        );
+                        model_error_reported = true;
+                    }
+                    continue;
+                };
+
+                tracing::info!(
+                    characters = text.chars().count(),
+                    "Synthesizing assistant speech chunk"
+                );
+
+                match synthesizer.synthesize(&text).and_then(|audio| AudioPlayback::play(&audio)) {
+                    Ok(()) => {
+                        tracing::info!("Speech chunk playback completed");
+                    }
+                    Err(error) => {
+                        tracing::error!("Speech chunk failed: {error:#}");
+                        let _ = app.emit(
+                            "assistant-error",
+                            serde_json::json!({
+                                "error": format!("Speech playback failed: {error}")
+                            }),
+                        );
+                    }
+                }
+            }
+
+            TtsCommand::Finish => {
+                tracing::info!("All generated speech chunks have finished playback");
+                model_error_reported = false;
+                finish_assistant_turn(&app, &assistant_busy);
+            }
+        }
+    }
+
+    tracing::warn!("TTS command channel closed");
+}
+
 fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .compact()
+        .with_target(false)
+        .with_thread_names(true)
+        .with_ansi(true)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(
+            |_| {
+                tracing_subscriber::EnvFilter::new("info,tao=warn,wry=warn,hyper=warn,reqwest=warn")
+            },
+        ))
         .init();
 
     let builder = tauri::Builder::default();
 
+    let (tts_sender, tts_receiver) = std::sync::mpsc::channel::<TtsCommand>();
+    let assistant_busy = Arc::new(AtomicBool::new(false));
+
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
 
+    let ai_client =
+        OllamaClient::new(OllamaConfig::default()).expect("Could not initialize Ollama client");
+
     builder
-        .manage(SpeechState::default())
+        .manage(AiState { client: ai_client, history: Arc::new(AsyncMutex::new(Vec::new())) })
+        .manage(TtsState { sender: tts_sender, assistant_busy: Arc::clone(&assistant_busy) })
+        .manage(SpeechState {
+            assistant_busy: Arc::clone(&assistant_busy),
+            ..SpeechState::default()
+        })
         .invoke_handler(tauri::generate_handler![start_wake_listener, stop_listening])
-        .setup(|app| {
+        .setup(move |app| {
+            let tts_app = app.handle().clone();
+            let tts_busy = Arc::clone(&assistant_busy);
+
+            thread::Builder::new()
+                .name("deskmate-tts".to_owned())
+                .spawn(move || {
+                    run_tts_worker(tts_receiver, tts_app, tts_busy);
+                })
+                .expect("Could not start TTS worker");
+
             #[cfg(target_os = "macos")]
             {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);

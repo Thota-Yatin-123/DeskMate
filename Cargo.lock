@@ -809,12 +809,14 @@ version = "0.1.0"
 name = "deskmate-desktop"
 version = "0.1.0"
 dependencies = [
+ "deskmate-ai-engine",
  "deskmate-voice-engine",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-nspanel",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

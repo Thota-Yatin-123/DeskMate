@@ -17,15 +17,16 @@ function App() {
   const [error, setError] = useState("");
   const [finalized, setFinalized] = useState<string[]>([]);
   const [interim, setInterim] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [listenersReady, setListenersReady] = useState(false);
+  const [assistantResponse, setAssistantResponse] = useState("");
 
-  const isListening = status === "listening" || status === "loading" || status === "wake_listening";
 
   useEffect(() => {
     let cancelled = false;
     let unlistenUpdates: (() => void) | undefined;
     let unlistenStatus: (() => void) | undefined;
+    let unlistenToken: (() => void) | undefined;
+    let unlistenComplete: (() => void) | undefined;
+    let unlistenAiError: (() => void) | undefined;
 
     Promise.all([
       listen<TranscriptionUpdate>("transcription-update", (event) => {
@@ -42,16 +43,30 @@ function App() {
         setStatus(event.payload.status);
         setError(event.payload.error ?? "");
       }),
-    ]).then(([updates, status]) => {
+      listen<{ token: string }>("assistant-token", (event) => {
+        setAssistantResponse((previous) => previous + event.payload.token);
+      }),
+      listen<{ text: string }>("assistant-complete", (event) => {
+        setAssistantResponse(event.payload.text);
+      }),
+      listen<{ error: string }>("assistant-error", (event) => {
+        setError(event.payload.error);
+      }),
+    ]).then(([updates, status, token, complete, aiError]) => {
       if (cancelled) {
         updates();
         status();
+        token();
+        complete();
+        aiError();
         return;
       }
 
       unlistenUpdates = updates;
       unlistenStatus = status;
-      setListenersReady(true);
+      unlistenToken = token;
+      unlistenComplete = complete;
+      unlistenAiError = aiError;
 
       invoke("start_wake_listener").catch((cause) => {
         setError(String(cause));
@@ -68,33 +83,17 @@ function App() {
       cancelled = true;
       unlistenUpdates?.();
       unlistenStatus?.();
+      unlistenToken?.();
+      unlistenComplete?.();
+      unlistenAiError?.();
     };
   }, []);
 
-  async function toggleListening() {
-    setBusy(true);
-    setError("");
-
-    try {
-      if (isListening) {
-        await invoke("stop_listening");
-      } else {
-        setFinalized([]);
-        setInterim("");
-        setStatus("loading");
-        await invoke("start_wake_listener");
-      }
-    } catch (cause) {
-      setError(String(cause));
-      setStatus("error");
-    } finally {
-      setBusy(false);
-    }
-  }
 
   const statusLabel =
     status === "loading" ? "LOADING MODELS" :
     status === "listening" ? "LISTENING" :
+    status === "thinking" ? "DOTS IS THINKING" :
     status === "wake_listening" ? "WAITING FOR HEY DOTS" :
     status === "error" ? "ERROR" :
     status === "stopped" ? "STOPPED" : status.toUpperCase();
@@ -108,6 +107,7 @@ function App() {
               ...styles.indicator,
               background:
                 status === "listening" ? "#70e0a0" :
+                status === "thinking" ? "#8bb8ff" :
                 status === "error" ? "#ff7777" : "#777f8b",
             }}
           />
@@ -142,21 +142,15 @@ function App() {
             <div style={styles.interimText}>{interim}</div>
           )}
 
+          {assistantResponse && (
+            <div style={styles.assistantText}>{assistantResponse}</div>
+          )}
+
           {error && (
             <div style={styles.error}>{error}</div>
           )}
         </div>
 
-        <button
-          onClick={toggleListening}
-          disabled={busy || !listenersReady}
-          style={{
-            ...styles.button,
-            opacity: busy || !listenersReady ? 0.55 : 1,
-          }}
-        >
-          {isListening ? "STOP" : "START WAKE LISTENING"}
-        </button>
       </section>
     </main>
   );
@@ -236,6 +230,12 @@ const styles: Record<string, React.CSSProperties> = {
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
   },
+  assistantText: {
+    color: "#8bb8ff",
+    whiteSpace: "pre-wrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+  },
   interimText: {
     color: "#a8b7ca",
     overflow: "hidden",
@@ -247,18 +247,6 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 9,
     overflow: "hidden",
     textOverflow: "ellipsis",
-  },
-  button: {
-    flexShrink: 0,
-    padding: "8px 10px",
-    color: "#e8edf4",
-    background: "rgba(255,255,255,0.08)",
-    border: "1px solid rgba(255,255,255,0.14)",
-    borderRadius: 6,
-    fontFamily: "inherit",
-    fontSize: 9,
-    letterSpacing: "0.06em",
-    cursor: "pointer",
   },
 };
 

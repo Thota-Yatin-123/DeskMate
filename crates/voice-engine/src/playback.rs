@@ -35,7 +35,11 @@ impl AudioPlayback {
             .context("Could not read the output device configuration")?;
 
         let sample_format = supported_config.sample_format();
-        let config: cpal::StreamConfig = supported_config.into();
+        let mut config: cpal::StreamConfig = supported_config.into();
+
+        // Give CoreAudio more time to service each output callback.
+        config.buffer_size = cpal::BufferSize::Fixed(2048);
+        let buffer_size = config.buffer_size;
 
         let output_rate = config.sample_rate;
 
@@ -147,7 +151,13 @@ impl AudioPlayback {
 
         stream.play().context("Could not start audio playback")?;
 
-        tracing::info!(output_rate, channels, ?sample_format, "Audio playback started");
+        tracing::info!(
+            output_rate,
+            channels,
+            ?sample_format,
+            ?buffer_size,
+            "Audio playback started"
+        );
 
         let playback_start = Instant::now();
 
@@ -175,7 +185,10 @@ impl AudioPlayback {
             ));
         }
 
-        // Keep the stream alive until all samples have been consumed.
+        // The callback has filled the final device buffer. Keep the stream
+        // alive briefly so CoreAudio can actually play that buffered audio.
+        thread::sleep(Duration::from_millis(60));
+
         drop(stream);
 
         tracing::info!("Audio playback completed");
