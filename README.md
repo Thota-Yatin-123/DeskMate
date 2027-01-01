@@ -19,6 +19,23 @@ All automated tests live in `tests/`.
 
 See `docs/architecture/ARCHITECTURE.md`.
 
+### AI providers
+
+The Rust AI engine exposes a provider-independent `ChatProvider` interface.
+Desktop generation uses this interface rather than calling an inference
+backend directly.
+
+- **Ollama** is the currently implemented provider.
+- Streaming responses use provider-neutral text and completion events.
+- Generation metrics and provider errors use shared types.
+- Stream delivery uses bounded buffering to apply backpressure.
+- Dropping a generation stream cancels its underlying generation task.
+- Desktop startup still uses Ollama-specific model preload and installed-model
+  checks.
+
+The cloud provider module is currently a placeholder. No cloud inference,
+gateway, authentication, or cloud synchronization backend is implemented.
+
 ## Directory structure
 
 `STRUCTURE.lock` defines the frozen architectural directory layout.
