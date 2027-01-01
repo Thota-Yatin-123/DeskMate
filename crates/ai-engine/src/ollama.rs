@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 pub struct OllamaConfig {
     pub base_url: String,
     pub connect_timeout: Duration,
+    /// Longest wait for the first response, which includes a cold model load.
+    pub first_token_timeout: Duration,
+    /// Longest silence allowed between streamed chunks.
+    pub idle_timeout: Duration,
 }
 
 impl Default for OllamaConfig {
@@ -16,6 +20,8 @@ impl Default for OllamaConfig {
         Self {
             base_url: "http://127.0.0.1:11434".to_string(),
             connect_timeout: Duration::from_secs(3),
+            first_token_timeout: Duration::from_secs(120),
+            idle_timeout: Duration::from_secs(45),
         }
     }
 }
@@ -24,7 +30,35 @@ impl Default for OllamaConfig {
 pub struct OllamaClient {
     client: Client,
     base_url: Url,
+    first_token_timeout: Duration,
+    idle_timeout: Duration,
 }
+
+/// Failures worth explaining differently to the user.
+#[derive(Debug)]
+pub enum OllamaError {
+    NotRunning,
+    ModelMissing(String),
+    Stalled(Duration),
+}
+
+impl std::fmt::Display for OllamaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => {
+                write!(f, "Ollama isn't running. Start it with `ollama serve`, then ask again.")
+            }
+            Self::ModelMissing(model) => {
+                write!(f, "The model {model} isn't installed. Run `ollama pull {model}`.")
+            }
+            Self::Stalled(after) => {
+                write!(f, "Ollama stopped responding for {} seconds.", after.as_secs())
+            }
+        }
+    }
+}
+
+impl std::error::Error for OllamaError {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -157,10 +191,17 @@ impl OllamaClient {
             .connect_timeout(config.connect_timeout)
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(2)
+            // Ollama is local; a system proxy must never see conversations.
+            .no_proxy()
             .build()
             .context("Failed to create Ollama HTTP client")?;
 
-        Ok(Self { client, base_url })
+        Ok(Self {
+            client,
+            base_url,
+            first_token_timeout: config.first_token_timeout,
+            idle_timeout: config.idle_timeout,
+        })
     }
 
     pub async fn is_available(&self) -> Result<bool> {
@@ -171,6 +212,48 @@ impl OllamaClient {
             Err(error) if error.is_connect() => Ok(false),
             Err(error) => Err(error).context("Ollama health check failed"),
         }
+    }
+
+    /// Names of the locally installed models.
+    pub async fn installed_models(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Tags {
+            models: Vec<Tag>,
+        }
+        #[derive(Deserialize)]
+        struct Tag {
+            name: String,
+        }
+
+        let url = self.endpoint("api/tags")?;
+        let send = self.client.get(url).timeout(Duration::from_secs(5)).send();
+        let response = send.await.map_err(connection_error)?;
+        let tags: Tags = response
+            .error_for_status()
+            .context("Ollama rejected the request")?
+            .json()
+            .await
+            .context("Unexpected model list from Ollama")?;
+        Ok(tags.models.into_iter().map(|tag| tag.name).collect())
+    }
+
+    /// Loads a model into memory ahead of the first question.
+    ///
+    /// `num_ctx` must match later requests, or Ollama reloads the model.
+    pub async fn preload(&self, model: &str, keep_alive: &str, num_ctx: u32) -> Result<()> {
+        let body = serde_json::json!({
+            "model": model,
+            "keep_alive": keep_alive,
+            "options": { "num_ctx": num_ctx },
+        });
+        let url = self.endpoint("api/generate")?;
+        let send = self.client.post(url).json(&body).send();
+        let response = tokio::time::timeout(self.first_token_timeout, send)
+            .await
+            .map_err(|_| OllamaError::Stalled(self.first_token_timeout))?
+            .map_err(connection_error)?;
+        check(response, model)?.bytes().await.context("Ollama preload was interrupted")?;
+        Ok(())
     }
 
     pub async fn chat_stream<F>(
@@ -208,22 +291,24 @@ impl OllamaClient {
             },
         };
 
-        let response = self
-            .client
-            .post(url)
-            .json(&payload)
-            .send()
+        let send = self.client.post(url).json(&payload).send();
+        let response = tokio::time::timeout(self.first_token_timeout, send)
             .await
-            .context("Failed to connect to Ollama")?
-            .error_for_status()
-            .context("Ollama rejected the chat request")?;
+            .map_err(|_| OllamaError::Stalled(self.first_token_timeout))?
+            .map_err(connection_error)?;
 
-        let mut stream = response.bytes_stream();
+        let mut stream = check(response, &request.model)?.bytes_stream();
         let mut buffer = Vec::with_capacity(8192);
         let mut metrics = GenerationMetrics::default();
         let mut received_done = false;
 
-        while let Some(chunk) = stream.next().await {
+        let mut patience = self.first_token_timeout;
+
+        while let Some(chunk) = tokio::time::timeout(patience, stream.next())
+            .await
+            .map_err(|_| OllamaError::Stalled(patience))?
+        {
+            patience = self.idle_timeout;
             let chunk = chunk.context("Ollama stream interrupted")?;
             buffer.extend_from_slice(&chunk);
 
@@ -236,10 +321,10 @@ impl OllamaClient {
             }
         }
 
-        if !buffer.is_empty() {
-            if let Some(done) = process_line(&buffer, &mut on_token, &mut metrics)? {
-                received_done = done;
-            }
+        if !buffer.is_empty()
+            && let Some(done) = process_line(&buffer, &mut on_token, &mut metrics)?
+        {
+            received_done = done;
         }
 
         if !received_done {
@@ -252,6 +337,21 @@ impl OllamaClient {
     fn endpoint(&self, path: &str) -> Result<Url> {
         self.base_url.join(path).context("Failed to construct Ollama endpoint")
     }
+}
+
+fn connection_error(error: reqwest::Error) -> anyhow::Error {
+    if error.is_connect() {
+        OllamaError::NotRunning.into()
+    } else {
+        anyhow::Error::new(error).context("Could not reach Ollama")
+    }
+}
+
+fn check(response: reqwest::Response, model: &str) -> Result<reqwest::Response> {
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(OllamaError::ModelMissing(model.to_owned()).into());
+    }
+    response.error_for_status().context("Ollama rejected the request")
 }
 
 fn process_line<F>(
@@ -275,10 +375,10 @@ where
         return Err(anyhow!("Ollama error: {error}"));
     }
 
-    if let Some(message) = chunk.message {
-        if !message.content.is_empty() {
-            on_token(&message.content);
-        }
+    if let Some(message) = chunk.message
+        && !message.content.is_empty()
+    {
+        on_token(&message.content);
     }
 
     if chunk.done {
@@ -299,6 +399,74 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    /// Serves one canned HTTP response, optionally never finishing the body.
+    async fn server(status: &str, body: &'static str, hang: bool) -> OllamaClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let length = body.len() + usize::from(hang) * 100;
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            if hang {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        OllamaClient::new(OllamaConfig {
+            base_url: format!("http://{address}"),
+            idle_timeout: Duration::from_millis(100),
+            ..OllamaConfig::default()
+        })
+        .unwrap()
+    }
+
+    async fn ask(client: &OllamaClient) -> (String, Result<GenerationMetrics>) {
+        let request = ChatRequest::new("test", vec![ChatMessage::user("hi")]);
+        let mut reply = String::new();
+        let result = client.chat_stream(&request, |token| reply.push_str(token)).await;
+        (reply, result)
+    }
+
+    #[tokio::test]
+    async fn streams_a_reply_over_http() {
+        let body = "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n\
+                    {\"message\":{\"content\":\"lo\"},\"done\":false}\n{\"done\":true}\n";
+        let (reply, result) = ask(&server("200 OK", body, false).await).await;
+        assert_eq!(reply, "Hello");
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_stalled_stream() {
+        let body = "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n";
+        let (_, result) = ask(&server("200 OK", body, true).await).await;
+        let error = result.unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(OllamaError::Stalled(_))), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn explains_a_missing_model() {
+        let (_, result) = ask(&server("404 Not Found", "", false).await).await;
+        assert!(result.unwrap_err().to_string().contains("ollama pull test"));
+    }
+
+    #[tokio::test]
+    async fn explains_that_ollama_is_not_running() {
+        let client = OllamaClient::new(OllamaConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            ..OllamaConfig::default()
+        })
+        .unwrap();
+        let (_, result) = ask(&client).await;
+        assert!(matches!(result.unwrap_err().downcast_ref(), Some(OllamaError::NotRunning)));
+    }
 
     #[test]
     fn parses_streamed_content() {

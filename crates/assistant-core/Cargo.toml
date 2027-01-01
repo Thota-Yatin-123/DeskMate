@@ -6,5 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 
+[dependencies]
+deskmate-ai-engine = { path = "../ai-engine" }
+tokio.workspace = true
+
 [lints]
 workspace = true

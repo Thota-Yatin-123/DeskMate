@@ -46,7 +46,8 @@ impl SpeechSynthesizer {
         let engine = OfflineTts::create(&config)
             .ok_or_else(|| anyhow!("Sherpa-ONNX could not load the Piper VITS model"))?;
 
-        tracing::info!(
+        tracing::debug!(
+            target: "dm::tts",
             sample_rate = engine.sample_rate(),
             speakers = engine.num_speakers(),
             "Piper TTS model loaded"
@@ -145,7 +146,7 @@ impl SpeechSynthesizer {
         wav.extend_from_slice(&data_size.to_le_bytes());
 
         for sample in &audio.samples {
-            let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
             wav.extend_from_slice(&pcm.to_le_bytes());
         }
 
@@ -153,6 +154,12 @@ impl SpeechSynthesizer {
             .with_context(|| format!("Could not write WAV file: {}", path.display()))?;
 
         Ok(audio)
+    }
+}
+
+impl crate::pipeline::Synthesize for SpeechSynthesizer {
+    fn synthesize(&self, text: &str) -> Result<SpeechAudio> {
+        SpeechSynthesizer::synthesize(self, text)
     }
 }
 

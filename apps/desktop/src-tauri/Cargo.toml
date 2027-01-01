@@ -12,6 +12,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["macos-private-api"] }
 deskmate-voice-engine = { path = "../../../crates/voice-engine" }
 deskmate-ai-engine = { path = "../../../crates/ai-engine" }
+deskmate-assistant-core = { path = "../../../crates/assistant-core" }
+anyhow.workspace = true
+# Local wall-clock timestamps for the runtime log.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

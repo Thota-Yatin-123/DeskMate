@@ -16,5 +16,9 @@ anyhow.workspace = true
 tracing.workspace = true
 piper-phonemize = "1.6.1"
 
+# GPU acceleration is only available on Apple platforms here.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { workspace = true, features = ["metal"] }
+
 [lints]
 workspace = true

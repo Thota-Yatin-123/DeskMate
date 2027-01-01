@@ -4,6 +4,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -12,19 +13,28 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::tts::SpeechAudio;
+use crate::{pipeline::AudioSink, tts::SpeechAudio};
 
-/// Plays synthesized mono audio through the default output device.
-pub struct AudioPlayback;
+/// One output stream that stays open for a whole reply, so consecutive chunks
+/// play without gaps.
+pub struct Player {
+    stream: cpal::Stream,
+    sender: Sender<Vec<f32>>,
+    output_rate: u32,
+    queued: usize,
+    played: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
+}
 
-impl AudioPlayback {
-    /// Plays audio and blocks until playback completes.
-    ///
-    /// Call this from a worker thread, not the Tauri UI thread.
-    pub fn play(audio: &SpeechAudio) -> Result<()> {
-        ensure!(!audio.samples.is_empty(), "Cannot play empty audio");
-        ensure!(audio.sample_rate > 0, "Invalid input sample rate");
+/// How close to the end of the queue `play` returns, leaving time to queue the
+/// next chunk before the device runs dry.
+const LOOKAHEAD: Duration = Duration::from_millis(120);
+/// Time for the device to play what the callback has already handed over.
+const DEVICE_TAIL: Duration = Duration::from_millis(80);
 
+impl Player {
+    /// Opens the default output device.
+    pub fn open() -> Result<Self> {
         let host = cpal::default_host();
 
         let device =
@@ -35,16 +45,12 @@ impl AudioPlayback {
             .context("Could not read the output device configuration")?;
 
         let sample_format = supported_config.sample_format();
-        let mut config: cpal::StreamConfig = supported_config.into();
-
-        // Give CoreAudio more time to service each output callback.
-        config.buffer_size = cpal::BufferSize::Fixed(2048);
-        let buffer_size = config.buffer_size;
-
-        let output_rate = config.sample_rate;
+        let base: cpal::StreamConfig = supported_config.into();
+        let output_rate = base.sample_rate;
+        let channels = base.channels as usize;
 
         ensure!(output_rate > 0, "Output device reported an invalid sample rate");
-
+        ensure!(channels > 0, "Output device reported zero channels");
         ensure!(
             matches!(
                 sample_format,
@@ -58,168 +64,193 @@ impl AudioPlayback {
             "Unsupported audio output sample format: {sample_format:?}"
         );
 
-        let channels = config.channels as usize;
+        let (sender, receiver) = mpsc::channel::<Vec<f32>>();
+        let played = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
 
-        ensure!(channels > 0, "Output device reported zero channels");
+        let mut config = base;
+        // Give CoreAudio more time to service each output callback.
+        config.buffer_size = cpal::BufferSize::Fixed(2048);
 
-        let samples = resample_linear(&audio.samples, audio.sample_rate, output_rate);
+        let build =
+            |config: cpal::StreamConfig, receiver: Receiver<Vec<f32>>| -> Result<cpal::Stream> {
+                let mut queue = Queue { receiver, current: Vec::new(), position: 0 };
+                let callback_played = Arc::clone(&played);
+                let callback_failed = Arc::clone(&failed);
+                let error_failed = Arc::clone(&failed);
 
-        ensure!(!samples.is_empty(), "Resampling produced no audio");
-
-        // Allow the expected audio duration plus five seconds for device
-        // scheduling and callback delays.
-        let playback_timeout = Duration::from_secs_f64(samples.len() as f64 / output_rate as f64)
-            + Duration::from_secs(5);
-
-        let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let finished = Arc::new(AtomicBool::new(false));
-        let failed = Arc::new(AtomicUsize::new(0));
-
-        let callback_cursor = Arc::clone(&cursor);
-        let callback_finished = Arc::clone(&finished);
-        let callback_samples = samples;
-
-        let error_flag = Arc::clone(&failed);
-        let stream_error_flag = Arc::clone(&failed);
-        let stream_error_finished = Arc::clone(&finished);
-
-        let stream = device
-            .build_output_stream_raw(
-                config,
-                sample_format,
-                move |data: &mut cpal::Data, _| {
-                    let position = callback_cursor.load(Ordering::Relaxed);
-
-                    let next = match sample_format {
-                        cpal::SampleFormat::F32 => data.as_slice_mut::<f32>().map(|output| {
-                            fill(output, &callback_samples, channels, position, |v| v)
-                        }),
-
-                        cpal::SampleFormat::F64 => data.as_slice_mut::<f64>().map(|output| {
-                            fill(output, &callback_samples, channels, position, |v| v as f64)
-                        }),
-
-                        cpal::SampleFormat::I16 => data.as_slice_mut::<i16>().map(|output| {
-                            fill(output, &callback_samples, channels, position, |v| {
-                                (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-                            })
-                        }),
-
-                        cpal::SampleFormat::U16 => data.as_slice_mut::<u16>().map(|output| {
-                            fill(output, &callback_samples, channels, position, |v| {
-                                ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16
-                            })
-                        }),
-
-                        cpal::SampleFormat::I32 => data.as_slice_mut::<i32>().map(|output| {
-                            fill(output, &callback_samples, channels, position, |v| {
-                                (v.clamp(-1.0, 1.0) * i32::MAX as f32) as i32
-                            })
-                        }),
-
-                        cpal::SampleFormat::U32 => data.as_slice_mut::<u32>().map(|output| {
-                            fill(output, &callback_samples, channels, position, |v| {
-                                ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * u32::MAX as f32) as u32
-                            })
-                        }),
-
-                        _ => None,
-                    };
-
-                    match next {
-                        Some(next_position) => {
-                            callback_cursor.store(next_position, Ordering::Relaxed);
-
-                            if next_position >= callback_samples.len() {
-                                callback_finished.store(true, Ordering::Release);
+                device
+                .build_output_stream_raw(
+                    config,
+                    sample_format,
+                    move |data: &mut cpal::Data, _| {
+                        macro_rules! render {
+                            ($type:ty, $convert:expr) => {
+                                data.as_slice_mut::<$type>()
+                                    .map(|out| fill(out, &mut queue, channels, $convert))
+                            };
+                        }
+                        let consumed = match sample_format {
+                            cpal::SampleFormat::F32 => render!(f32, |v| v),
+                            cpal::SampleFormat::F64 => render!(f64, f64::from),
+                            cpal::SampleFormat::I16 => {
+                                render!(i16, |v| (v.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
                             }
+                            cpal::SampleFormat::U16 => render!(u16, |v| ((v.clamp(-1.0, 1.0) * 0.5
+                                + 0.5)
+                                * f32::from(u16::MAX))
+                                as u16),
+                            cpal::SampleFormat::I32 => {
+                                render!(i32, |v| (v.clamp(-1.0, 1.0) * i32::MAX as f32) as i32)
+                            }
+                            cpal::SampleFormat::U32 => render!(u32, |v| ((v.clamp(-1.0, 1.0) * 0.5
+                                + 0.5)
+                                * u32::MAX as f32)
+                                as u32),
+                            _ => None,
+                        };
+                        match consumed {
+                            Some(count) => {
+                                callback_played.fetch_add(count, Ordering::Release);
+                            }
+                            None => callback_failed.store(true, Ordering::Release),
                         }
-                        None => {
-                            error_flag.store(1, Ordering::Release);
-                            callback_finished.store(true, Ordering::Release);
+                    },
+                    move |error| {
+                        // Overloads and device rerouting leave the stream
+                        // running; only other errors end the reply.
+                        if matches!(
+                            error.kind(),
+                            cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged
+                        ) {
+                            tracing::warn!(target: "dm::audio", "Output stream notice: {error}");
+                        } else {
+                            tracing::error!(target: "dm::audio", "Output stream error: {error}");
+                            error_failed.store(true, Ordering::Release);
                         }
-                    }
-                },
-                move |error| {
-                    tracing::error!("Audio playback stream error: {error}");
-                    stream_error_flag.store(2, Ordering::Release);
-                    stream_error_finished.store(true, Ordering::Release);
-                },
-                None,
-            )
-            .context("Could not create audio output stream")?;
+                    },
+                    None,
+                )
+                .context("Could not create the audio output stream")
+            };
+
+        let (stream, sender) = if let Ok(stream) = build(config, receiver) {
+            (stream, sender)
+        } else {
+            // Some devices reject a fixed buffer size.
+            let (sender, receiver) = mpsc::channel();
+            config.buffer_size = cpal::BufferSize::Default;
+            (build(config, receiver)?, sender)
+        };
 
         stream.play().context("Could not start audio playback")?;
 
-        tracing::info!(
-            output_rate,
-            channels,
-            ?sample_format,
-            ?buffer_size,
-            "Audio playback started"
-        );
+        tracing::debug!(target: "dm::audio", output_rate, channels, "Output stream opened");
 
-        let playback_start = Instant::now();
+        Ok(Self { stream, sender, output_rate, queued: 0, played, failed })
+    }
 
-        while !finished.load(Ordering::Acquire) {
-            let failure = failed.load(Ordering::Acquire);
+    fn enqueue(&mut self, audio: &SpeechAudio) -> Result<()> {
+        ensure!(!audio.samples.is_empty(), "Cannot play empty audio");
+        ensure!(audio.sample_rate > 0, "Invalid input sample rate");
 
-            if failure != 0 {
-                return Err(anyhow!("Audio playback failed (diagnostic code {failure})"));
+        let samples = resample_linear(&audio.samples, audio.sample_rate, self.output_rate);
+        self.queued += samples.len();
+        self.sender.send(samples).map_err(|_| anyhow!("The audio output stream closed"))
+    }
+
+    /// Waits until no more than `remaining` samples are left to play.
+    fn wait(&self, remaining: usize, cancel: &AtomicBool) -> Result<()> {
+        let left = self.queued.saturating_sub(self.played.load(Ordering::Acquire));
+        let timeout = Duration::from_secs_f64(left as f64 / f64::from(self.output_rate))
+            + Duration::from_secs(5);
+        let start = Instant::now();
+
+        while self.queued.saturating_sub(self.played.load(Ordering::Acquire)) > remaining {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
             }
-
-            if playback_start.elapsed() >= playback_timeout {
-                return Err(anyhow!(
-                    "Audio playback timed out after {:.1} seconds",
-                    playback_timeout.as_secs_f64()
-                ));
-            }
-
+            ensure!(!self.failed.load(Ordering::Acquire), "The audio output device failed");
+            ensure!(start.elapsed() < timeout, "Audio playback timed out");
             thread::sleep(Duration::from_millis(10));
         }
-
-        if failed.load(Ordering::Acquire) != 0 {
-            return Err(anyhow!(
-                "Audio playback failed (diagnostic code {})",
-                failed.load(Ordering::Acquire)
-            ));
-        }
-
-        // The callback has filled the final device buffer. Keep the stream
-        // alive briefly so CoreAudio can actually play that buffered audio.
-        thread::sleep(Duration::from_millis(60));
-
-        drop(stream);
-
-        tracing::info!("Audio playback completed");
 
         Ok(())
     }
 }
 
-fn fill<T: Copy>(
-    output: &mut [T],
-    samples: &[f32],
-    channels: usize,
-    position: usize,
-    convert: impl Fn(f32) -> T,
-) -> usize {
-    let mut cursor = position;
-
-    for frame in output.chunks_mut(channels) {
-        let sample = samples.get(cursor).copied().unwrap_or(0.0);
-        let converted = convert(sample);
-
-        for channel in frame {
-            *channel = converted;
-        }
-
-        if cursor < samples.len() {
-            cursor += 1;
-        }
+impl AudioSink for Player {
+    fn play(&mut self, audio: &SpeechAudio, cancel: &AtomicBool) -> Result<()> {
+        self.enqueue(audio)?;
+        let lookahead = LOOKAHEAD.as_millis() as usize * self.output_rate as usize / 1000;
+        self.wait(lookahead, cancel)
     }
 
-    cursor
+    fn drain(&mut self, cancel: &AtomicBool) -> Result<()> {
+        self.wait(0, cancel)?;
+        if !cancel.load(Ordering::Acquire) {
+            thread::sleep(DEVICE_TAIL);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Silence immediately on cancellation.
+        let _ = self.stream.pause();
+    }
+}
+
+/// Plays synthesized mono audio through the default output device.
+pub struct AudioPlayback;
+
+impl AudioPlayback {
+    /// Plays one clip and blocks until it has finished.
+    pub fn play(audio: &SpeechAudio) -> Result<()> {
+        let never = AtomicBool::new(false);
+        let mut player = Player::open()?;
+        player.enqueue(audio)?;
+        player.drain(&never)
+    }
+}
+
+/// Audio waiting for the device, owned by the output callback.
+struct Queue {
+    receiver: Receiver<Vec<f32>>,
+    current: Vec<f32>,
+    position: usize,
+}
+
+impl Queue {
+    fn next(&mut self) -> Option<f32> {
+        while self.position >= self.current.len() {
+            self.current = self.receiver.try_recv().ok()?;
+            self.position = 0;
+        }
+        let sample = self.current[self.position];
+        self.position += 1;
+        Some(sample)
+    }
+}
+
+/// Writes queued mono audio to every channel, padding with silence, and returns
+/// how many source samples were consumed.
+fn fill<T: Copy>(
+    output: &mut [T],
+    queue: &mut Queue,
+    channels: usize,
+    convert: impl Fn(f32) -> T,
+) -> usize {
+    let mut consumed = 0;
+
+    for frame in output.chunks_mut(channels) {
+        let next = queue.next();
+        consumed += usize::from(next.is_some());
+        frame.fill(convert(next.unwrap_or(0.0)));
+    }
+
+    consumed
 }
 
 /// Linear interpolation for converting between device sample rates.
@@ -229,9 +260,9 @@ fn resample_linear(samples: &[f32], input_rate: u32, output_rate: u32) -> Vec<f3
     }
 
     let output_length =
-        (samples.len() as u64 * output_rate as u64).div_ceil(input_rate as u64) as usize;
+        (samples.len() as u64 * u64::from(output_rate)).div_ceil(u64::from(input_rate)) as usize;
 
-    let ratio = input_rate as f64 / output_rate as f64;
+    let ratio = f64::from(input_rate) / f64::from(output_rate);
 
     (0..output_length)
         .map(|index| {
@@ -275,14 +306,17 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_mono_audio_across_stereo_channels() {
-        let samples = [0.5, -0.5];
-        let mut output = [0.0f32; 4];
+    fn duplicates_mono_audio_across_channels_and_crosses_chunks() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(vec![0.5]).unwrap();
+        sender.send(vec![-0.5]).unwrap();
+        let mut queue = Queue { receiver, current: Vec::new(), position: 0 };
+        let mut output = [1.0f32; 6];
 
-        let next = fill(&mut output, &samples, 2, 0, |v| v);
+        let consumed = fill(&mut output, &mut queue, 2, |v| v);
 
-        assert_eq!(output, [0.5, 0.5, -0.5, -0.5]);
-        assert_eq!(next, 2);
+        assert_eq!(output, [0.5, 0.5, -0.5, -0.5, 0.0, 0.0]);
+        assert_eq!(consumed, 2);
     }
 }
 

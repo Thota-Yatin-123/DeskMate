@@ -159,9 +159,10 @@ fn record_result(
          - Completion reason: {}\n\
          - Potentially truncated: {}\n\n\
          **Model response:**\n\n{output}\n\n---\n",
-        first_token
-            .map(|duration| format!("{:.3}s", duration.as_secs_f64()))
-            .unwrap_or_else(|| "No token received".into()),
+        first_token.map_or_else(
+            || "No token received".into(),
+            |duration| format!("{:.3}s", duration.as_secs_f64())
+        ),
         total.as_secs_f64(),
         metrics.prompt_tokens,
         metrics.generated_tokens,
@@ -236,9 +237,7 @@ async fn main() -> anyhow::Result<()> {
                 Ok((output, metrics, first_token, total)) => {
                     println!(
                         "TTFT: {} | Speed: {:.2} tok/s | Tokens: {} | Truncated: {}",
-                        first_token
-                            .map(|duration| format!("{:.2}s", duration.as_secs_f64()))
-                            .unwrap_or_else(|| "N/A".into()),
+                        first_token.map_or_else(|| "N/A".into(), |duration| format!("{:.2}s", duration.as_secs_f64())),
                         metrics.tokens_per_second(),
                         metrics.generated_tokens,
                         if metrics.was_truncated() { "YES" } else { "No" },
@@ -310,9 +309,10 @@ async fn main() -> anyhow::Result<()> {
                     println!(
                         "Turn {}: TTFT {} | Speed {:.2} tok/s",
                         turn_index + 1,
-                        first_token
-                            .map(|duration| format!("{:.2}s", duration.as_secs_f64()))
-                            .unwrap_or_else(|| "N/A".into()),
+                        first_token.map_or_else(
+                            || "N/A".into(),
+                            |duration| format!("{:.2}s", duration.as_secs_f64())
+                        ),
                         metrics.tokens_per_second(),
                     );
 

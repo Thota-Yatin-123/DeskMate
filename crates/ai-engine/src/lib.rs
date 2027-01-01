@@ -5,4 +5,5 @@ pub mod ollama;
 
 pub use ollama::{
     ChatMessage, ChatRequest, GenerationMetrics, GenerationOptions, OllamaClient, OllamaConfig,
+    OllamaError,
 };

@@ -34,12 +34,29 @@ cpal = "0.18.2"
 rubato = "0.16.2"
 silero = { version = "0.7.0", default-features = false, features = ["onnx"] }
 sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
-whisper-rs = { version = "0.16.0", features = ["metal"] }
+whisper-rs = "0.16.0"
+
+# Debug builds of audio DSP and inference are many times slower, which makes
+# `tauri dev` feel broken. Optimise dependencies; keep our crates debuggable.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]
-all = "warn"
-pedantic = "warn"
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Noise for audio DSP and internal crates.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
