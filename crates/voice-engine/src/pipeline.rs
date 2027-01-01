@@ -56,6 +56,7 @@ pub enum SpeechEvent {
     Speaking {
         turn: u64,
         text: String,
+        duration: Duration,
     },
     Synthesized {
         turn: u64,
@@ -80,7 +81,7 @@ enum Job {
 }
 
 enum Ready {
-    Audio(Utterance, String, SpeechAudio),
+    Audio(Utterance, String, SpeechAudio, Duration),
     Finish(Utterance),
 }
 
@@ -158,13 +159,14 @@ fn synthesis_loop<S, L>(
                     Ok(audio) => {
                         let seconds =
                             audio.samples.len() as f64 / f64::from(audio.sample_rate.max(1));
+                        let duration = Duration::from_secs_f64(seconds);
                         events(SpeechEvent::Synthesized {
                             turn,
                             characters: text.chars().count(),
                             took: started.elapsed(),
-                            audio: Duration::from_secs_f64(seconds),
+                            audio: duration,
                         });
-                        Ready::Audio(utterance, text, audio)
+                        Ready::Audio(utterance, text, audio, duration)
                     }
                     Err(error) => {
                         // One report per reply is enough.
@@ -190,7 +192,7 @@ fn playback_loop(mut open_sink: OpenSink, ready: &Receiver<Ready>, events: &dyn 
 
     while let Ok(message) = ready.recv() {
         match message {
-            Ready::Audio(utterance, text, audio) => {
+            Ready::Audio(utterance, text, audio, duration) => {
                 let turn = utterance.turn;
                 // A cancelled reply's device stream must not outlive it.
                 if sink.as_ref().is_some_and(|(owner, _)| *owner != turn) || utterance.cancelled() {
@@ -205,7 +207,7 @@ fn playback_loop(mut open_sink: OpenSink, ready: &Receiver<Ready>, events: &dyn 
                         sink = Some((turn, open_sink()?));
                     }
                     let Some((_, output)) = sink.as_mut() else { return Ok(()) };
-                    events(SpeechEvent::Speaking { turn, text });
+                    events(SpeechEvent::Speaking { turn, text, duration });
                     output.play(&audio, &utterance.cancel)
                 })();
 

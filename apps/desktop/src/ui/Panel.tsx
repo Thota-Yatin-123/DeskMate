@@ -1,8 +1,8 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { parseInline } from "../state/markdown";
 import { hint, isResponding, title, type Session } from "../state/session";
 import { DotField } from "./DotField";
-import { Reply, Spans } from "./Reply";
+import { Spans } from "./Reply";
 
 export type PanelActions = {
   retry: () => void;
@@ -21,8 +21,105 @@ type Props = {
   actions: PanelActions;
 };
 
+
 export function Panel({ session, expanded, level, actions }: Props) {
-  const { status, said, interim, reply, error, caption, truncated, stale } = session;
+  const { status, said, interim, reply, error, caption, captionDurationMs, captionVersion, truncated, stale } = session;
+  const [spokenText, setSpokenText] = useState("");
+  const spokenWindow = useRef<HTMLDivElement>(null);
+
+  type CaptionChunk = { text: string; durationMs: number };
+  const captionQueue = useRef<CaptionChunk[]>([]);
+  const captionTimer = useRef<number | null>(null);
+  const captionRunning = useRef(false);
+  const captionRunner = useRef<() => void>(() => {});
+
+  // Reveal two words ahead, then pace the rest across the audio duration.
+  captionRunner.current = () => {
+    if (captionRunning.current) return;
+
+    const chunk = captionQueue.current.shift();
+    if (!chunk) return;
+
+    captionRunning.current = true;
+
+    const words = chunk.text.match(/\S+\s*/g) ?? [chunk.text];
+    let index = Math.min(2, words.length);
+    const duration = Math.max(0, chunk.durationMs);
+
+    setSpokenText(current => current + words.slice(0, index).join(""));
+
+    const remaining = words.length - index;
+
+    const finish = () => {
+      captionRunning.current = false;
+      captionTimer.current = null;
+      captionRunner.current();
+    };
+
+    if (remaining === 0) {
+      captionTimer.current = window.setTimeout(finish, duration);
+      return;
+    }
+
+    const interval = duration / remaining;
+
+    const revealNext = () => {
+      setSpokenText(current => current + words[index]);
+      index += 1;
+
+      if (index < words.length) {
+        captionTimer.current = window.setTimeout(revealNext, interval);
+      } else {
+        finish();
+      }
+    };
+
+    captionTimer.current = window.setTimeout(revealNext, interval);
+  };
+
+  // Queue chunks in event order, including identical consecutive captions.
+  useEffect(() => {
+    if (status !== "speaking" || !caption.trim()) return;
+
+    captionQueue.current.push({
+      text: caption.trim(),
+      durationMs: captionDurationMs,
+    });
+
+    captionRunner.current();
+  }, [captionVersion, status]);
+
+  // Clear pending captions when speech ends or is interrupted.
+  useEffect(() => {
+    if (status === "speaking") return;
+
+    captionQueue.current = [];
+    captionRunning.current = false;
+
+    if (captionTimer.current !== null) {
+      window.clearTimeout(captionTimer.current);
+      captionTimer.current = null;
+    }
+
+    setSpokenText("");
+  }, [status]);
+
+  useEffect(() => {
+    return () => {
+      if (captionTimer.current !== null) {
+        window.clearTimeout(captionTimer.current);
+      }
+    };
+  }, []);
+
+  // Keep the latest spoken text visible.
+  useEffect(() => {
+    const element = spokenWindow.current;
+    if (element) {
+      element.scrollTop = element.scrollHeight - element.clientHeight;
+    }
+  }, [spokenText]);
+
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const responding = isResponding(status);
@@ -82,14 +179,15 @@ export function Panel({ session, expanded, level, actions }: Props) {
         >
           {empty && <p className="hint">{hint(status)}</p>}
           {!reply && status === "thinking" && <p className="hint">Working on it…</p>}
-          <Reply text={reply} />
+          <div className="spoken-window" ref={spokenWindow} aria-live="off">
+            <p className="spoken-line">{spokenText}</p>
+          </div>
           {truncated && <p className="hint">This reply reached the length limit.</p>}
           {error && (
             <p className="error" role="alert"><Spans spans={parseInline(error)} /></p>
           )}
         </div>
 
-        {caption && <p className="caption">{caption}</p>}
       </div>
     </main>
   );

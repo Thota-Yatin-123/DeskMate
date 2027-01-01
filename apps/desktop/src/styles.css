@@ -159,7 +159,7 @@ p {
   overflow-y: auto;
   font-size: 13.5px;
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   user-select: text;
   border-radius: 4px;
 }
@@ -181,6 +181,27 @@ p {
 }
 
 .reply p {
+  white-space: pre-wrap;
+}
+
+.spoken-window {
+  height: 87px;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  scrollbar-width: none;
+}
+
+.spoken-window::-webkit-scrollbar {
+  display: none;
+}
+
+.spoken-line {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: break-word;
   white-space: pre-wrap;
 }
 
@@ -215,13 +236,3 @@ p {
   color: var(--text);
 }
 
-.caption {
-  flex: none;
-  padding-top: 4px;
-  border-top: 1px solid var(--edge);
-  font-size: 11px;
-  color: color-mix(in srgb, var(--accent) 70%, var(--muted));
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}

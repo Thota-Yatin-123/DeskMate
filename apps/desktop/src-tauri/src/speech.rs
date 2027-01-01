@@ -39,7 +39,7 @@ pub fn start(app: AppHandle, shared: Arc<Shared>, model_dir: PathBuf) -> Result<
         },
         Box::new(|| Ok(Box::new(Player::open()?) as Box<dyn AudioSink>)),
         move |event| match event {
-            SpeechEvent::Speaking { turn, text } => {
+            SpeechEvent::Speaking { turn, text, duration } => {
                 if shared.turns.current_id() != Some(turn) {
                     return;
                 }
@@ -52,7 +52,7 @@ pub fn start(app: AppHandle, shared: Arc<Shared>, model_dir: PathBuf) -> Result<
                     );
                     events::status(&app, "speaking", None);
                 }
-                events::caption(&app, turn, &text);
+                events::caption(&app, turn, &text, duration.as_millis() as u64);
                 shared.set_caption(&text);
             }
             SpeechEvent::Synthesized { characters, took, audio, .. } => {

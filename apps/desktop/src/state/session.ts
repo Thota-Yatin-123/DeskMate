@@ -16,7 +16,7 @@ export type SessionEvent =
   | { type: "assistant-token"; turn: number; token: string }
   | { type: "assistant-complete"; turn: number; text: string; truncated: boolean }
   | { type: "assistant-error"; error: string }
-  | { type: "speech-caption"; turn: number; text: string };
+  | { type: "speech-caption"; turn: number; text: string; duration_ms: number };
 
 export type Session = {
   status: Status;
@@ -27,6 +27,8 @@ export type Session = {
   reply: string;
   turn: number;
   caption: string;
+  captionDurationMs: number;
+  captionVersion: number;
   truncated: boolean;
   /** The exchange on screen is from before the current listening window. */
   stale: boolean;
@@ -40,6 +42,8 @@ export const initialSession: Session = {
   reply: "",
   turn: 0,
   caption: "",
+  captionDurationMs: 0,
+  captionVersion: 0,
   truncated: false,
   stale: false,
 };
@@ -68,7 +72,12 @@ export function reduce(state: Session, event: SessionEvent): Session {
       return { ...state, error: event.error };
     case "speech-caption":
       if (event.turn < state.turn) return state;
-      return { ...state, caption: event.text };
+      return {
+        ...state,
+        caption: event.text,
+        captionDurationMs: event.duration_ms,
+        captionVersion: state.captionVersion + 1,
+      };
   }
 }
 
@@ -77,7 +86,12 @@ function changeStatus(state: Session, status: Status, error: string): Session {
   // interruption has already moved the conversation on.
   if (status === "speaking" && !isResponding(state.status)) return state;
 
-  const next = { ...state, status, caption: status === "speaking" ? state.caption : "" };
+  const next = {
+    ...state,
+    status,
+    caption: status === "speaking" ? state.caption : "",
+    captionDurationMs: status === "speaking" ? state.captionDurationMs : 0,
+  };
   if (error) next.error = error;
 
   switch (status) {
