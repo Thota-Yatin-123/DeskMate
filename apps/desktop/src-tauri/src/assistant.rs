@@ -5,12 +5,16 @@ use std::{
     time::Instant,
 };
 
-use deskmate_ai_engine::{ChatRequest, GenerationOptions, OllamaClient};
+use deskmate_ai_engine::{
+    ChatProvider, GenerationOptions, OllamaClient, ProviderChatMessage, ProviderChatRequest,
+    ProviderError, ProviderEvent, ProviderGenerationMetrics, ProviderGenerationOptions,
+};
 use deskmate_assistant_core::Turn;
 use deskmate_voice_engine::{
     pipeline::{SpeechPipeline, Utterance},
     speech_text::SpeechStream,
 };
+use futures_util::StreamExt;
 use tauri::AppHandle;
 
 use crate::{events, runtime::Shared};
@@ -20,6 +24,7 @@ const KEEP_ALIVE: &str = "30m";
 #[derive(Clone)]
 pub struct Assistant {
     pub client: OllamaClient,
+    pub provider: Arc<dyn ChatProvider>,
     pub model: String,
     pub speech: SpeechPipeline,
     pub shared: Arc<Shared>,
@@ -93,9 +98,18 @@ impl Assistant {
     async fn run(&self, app: &AppHandle, turn: &Turn, text: String) {
         let mut release = Release { shared: Arc::clone(&self.shared), id: Some(turn.id) };
         let utterance = Utterance { turn: turn.id, cancel: Arc::clone(&turn.cancel_flag) };
-        let request = ChatRequest {
-            keep_alive: KEEP_ALIVE.into(),
-            ..ChatRequest::new(self.model.clone(), self.shared.history().request(&text))
+        let messages = self
+            .shared
+            .history()
+            .request(&text)
+            .into_iter()
+            .map(|message| ProviderChatMessage { role: message.role, content: message.content })
+            .collect();
+
+        let request = ProviderChatRequest {
+            model: self.model.clone(),
+            messages,
+            options: ProviderGenerationOptions::default(),
         };
 
         tracing::info!(
@@ -111,46 +125,87 @@ impl Assistant {
         let mut speech = SpeechStream::new();
         let mut speech_alive = true;
 
-        let outcome = {
-            let stream = self.client.chat_stream(&request, |token| {
-                if turn.is_cancelled() {
-                    return;
+        let generation = tokio::select! {
+            biased;
+            () = turn.cancelled() => None,
+            result = self.provider.generate(request) => Some(result),
+        };
+
+        let outcome: Option<Result<ProviderGenerationMetrics, ProviderError>> = match generation {
+            None => None,
+            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(mut stream)) => {
+                let mut result = None;
+
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        () = turn.cancelled() => break,
+                        item = stream.next() => item,
+                    };
+
+                    match next {
+                        Some(Ok(ProviderEvent::TextDelta(token))) => {
+                            if turn.is_cancelled() {
+                                break;
+                            }
+
+                            first_token.get_or_insert_with(|| started.elapsed());
+                            reply.push_str(&token);
+                            events::token(app, turn.id, &token);
+
+                            for chunk in speech.push(&token) {
+                                speech_alive &= self.speech.speak(&utterance, chunk);
+                            }
+                        }
+                        Some(Ok(ProviderEvent::Completed(metrics))) => {
+                            result = Some(Ok(metrics));
+                            break;
+                        }
+                        Some(Err(error)) => {
+                            result = Some(Err(error));
+                            break;
+                        }
+                        None => {
+                            result = Some(Err(ProviderError::Protocol(
+                                "Provider stream ended without a completion event".into(),
+                            )));
+                            break;
+                        }
+                    }
                 }
-                first_token.get_or_insert_with(|| started.elapsed());
-                reply.push_str(token);
-                events::token(app, turn.id, token);
-                for chunk in speech.push(token) {
-                    speech_alive &= self.speech.speak(&utterance, chunk);
-                }
-            });
-            tokio::select! {
-                biased;
-                () = turn.cancelled() => None,
-                result = stream => Some(result),
+
+                result
             }
         };
 
         match outcome {
             None => {
-                tracing::info!(target: "dm::llm", characters = reply.len(), "Reply interrupted");
+                tracing::info!(
+                    target: "dm::llm",
+                    characters = reply.len(),
+                    "Reply interrupted"
+                );
                 self.shared.history().record(text, reply);
             }
             Some(Ok(metrics)) => {
                 tracing::info!(
                     target: "dm::llm",
                     first_token_ms = first_token.map_or(0, |d| d.as_millis()),
-                    tokens = metrics.generated_tokens,
-                    tok_per_s = format!("{:.1}", metrics.tokens_per_second()),
+                    tokens = ?metrics.generated_tokens,
+                    tok_per_s = ?metrics.tokens_per_second(),
                     "Generation complete"
                 );
+
                 if metrics.was_truncated() {
                     tracing::warn!(target: "dm::llm", "Reply hit the length limit");
                 }
+
                 events::complete(app, turn.id, &reply, metrics.was_truncated());
                 self.shared.history().record(text, reply);
             }
             Some(Err(error)) => {
-                tracing::error!(target: "dm::llm", "Generation failed: {error:#}");
+                tracing::error!(target: "dm::llm", "Generation failed: {error}");
                 events::assistant_error(app, &error.to_string());
             }
         }

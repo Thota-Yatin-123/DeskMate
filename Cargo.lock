@@ -829,6 +829,7 @@ dependencies = [
  "deskmate-ai-engine",
  "deskmate-assistant-core",
  "deskmate-voice-engine",
+ "futures-util",
  "serde",
  "serde_json",
  "tauri",

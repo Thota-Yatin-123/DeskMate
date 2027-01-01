@@ -85,11 +85,12 @@ pub struct GenerationOptions {
     pub num_ctx: u32,
     pub num_predict: u32,
     pub temperature: f32,
+    pub top_p: Option<f32>,
 }
 
 impl Default for GenerationOptions {
     fn default() -> Self {
-        Self { num_ctx: 4096, num_predict: 512, temperature: 0.6 }
+        Self { num_ctx: 4096, num_predict: 512, temperature: 0.6, top_p: None }
     }
 }
 
@@ -155,6 +156,8 @@ struct OllamaOptions {
     num_ctx: u32,
     num_predict: u32,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +291,7 @@ impl OllamaClient {
                 num_ctx: request.options.num_ctx,
                 num_predict: request.options.num_predict,
                 temperature: request.options.temperature,
+                top_p: request.options.top_p,
             },
         };
 
@@ -323,6 +327,89 @@ impl OllamaClient {
 
         if !buffer.is_empty()
             && let Some(done) = process_line(&buffer, &mut on_token, &mut metrics)?
+        {
+            received_done = done;
+        }
+
+        if !received_done {
+            return Err(anyhow!("Ollama stream ended before completion"));
+        }
+
+        Ok(metrics)
+    }
+
+    /// Streams generated tokens through an asynchronous callback.
+    ///
+    /// Unlike `chat_stream`, this method awaits each callback before
+    /// processing more output, allowing consumers to apply backpressure.
+    pub async fn chat_stream_async<F, Fut>(
+        &self,
+        request: &ChatRequest,
+        mut on_token: F,
+    ) -> Result<GenerationMetrics>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if request.model.trim().is_empty() {
+            return Err(anyhow!("Model name cannot be empty"));
+        }
+
+        if request.messages.is_empty() {
+            return Err(anyhow!("Chat requires at least one message"));
+        }
+
+        if request.options.num_ctx == 0 || request.options.num_predict == 0 {
+            return Err(anyhow!("Context and prediction limits must be non-zero"));
+        }
+
+        let url = self.endpoint("api/chat")?;
+
+        let payload = OllamaChatPayload {
+            model: &request.model,
+            messages: &request.messages,
+            stream: true,
+            think: request.think,
+            keep_alive: &request.keep_alive,
+            options: OllamaOptions {
+                num_ctx: request.options.num_ctx,
+                num_predict: request.options.num_predict,
+                temperature: request.options.temperature,
+                top_p: request.options.top_p,
+            },
+        };
+
+        let send = self.client.post(url).json(&payload).send();
+        let response = tokio::time::timeout(self.first_token_timeout, send)
+            .await
+            .map_err(|_| OllamaError::Stalled(self.first_token_timeout))?
+            .map_err(connection_error)?;
+
+        let mut stream = check(response, &request.model)?.bytes_stream();
+        let mut buffer = Vec::with_capacity(8192);
+        let mut metrics = GenerationMetrics::default();
+        let mut received_done = false;
+        let mut patience = self.first_token_timeout;
+
+        while let Some(chunk) = tokio::time::timeout(patience, stream.next())
+            .await
+            .map_err(|_| OllamaError::Stalled(patience))?
+        {
+            patience = self.idle_timeout;
+            let chunk = chunk.context("Ollama stream interrupted")?;
+            buffer.extend_from_slice(&chunk);
+
+            while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=newline).collect();
+
+                if let Some(done) = process_line_async(&line, &mut on_token, &mut metrics).await? {
+                    received_done = done;
+                }
+            }
+        }
+
+        if !buffer.is_empty()
+            && let Some(done) = process_line_async(&buffer, &mut on_token, &mut metrics).await?
         {
             received_done = done;
         }
@@ -396,6 +483,49 @@ where
     Ok(Some(false))
 }
 
+async fn process_line_async<F, Fut>(
+    line: &[u8],
+    on_token: &mut F,
+    metrics: &mut GenerationMetrics,
+) -> Result<Option<bool>>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let line = std::str::from_utf8(line).context("Ollama returned invalid UTF-8")?.trim();
+
+    if line.is_empty() {
+        return Ok(None);
+    }
+
+    let chunk: OllamaStreamChunk =
+        serde_json::from_str(line).context("Invalid Ollama stream response")?;
+
+    if let Some(error) = chunk.error {
+        return Err(anyhow!("Ollama error: {error}"));
+    }
+
+    if let Some(message) = chunk.message
+        && !message.content.is_empty()
+    {
+        on_token(message.content).await;
+    }
+
+    if chunk.done {
+        metrics.done_reason = chunk.done_reason;
+        metrics.prompt_tokens = chunk.prompt_eval_count;
+        metrics.generated_tokens = chunk.eval_count;
+        metrics.prompt_duration_ns = chunk.prompt_eval_duration;
+        metrics.generation_duration_ns = chunk.eval_duration;
+        metrics.total_duration_ns = chunk.total_duration;
+        metrics.load_duration_ns = chunk.load_duration;
+
+        return Ok(Some(true));
+    }
+
+    Ok(Some(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +571,40 @@ mod tests {
         let (reply, result) = ask(&server("200 OK", body, false).await).await;
         assert_eq!(reply, "Hello");
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_streaming_delivers_tokens_and_completion_metrics() {
+        let body = concat!(
+            "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n",
+            "{\"message\":{\"content\":\"lo\"},\"done\":false}\n",
+            "{\"done\":true,\"done_reason\":\"stop\",\"eval_count\":2}\n"
+        );
+
+        let client = server("200 OK", body, false).await;
+        let request = ChatRequest::new("test", vec![ChatMessage::user("hi")]);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        let metrics = client
+            .chat_stream_async(&request, |token| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(token).unwrap();
+                }
+            })
+            .await
+            .unwrap();
+
+        drop(sender);
+
+        let mut reply = String::new();
+        while let Some(token) = receiver.recv().await {
+            reply.push_str(&token);
+        }
+
+        assert_eq!(reply, "Hello");
+        assert_eq!(metrics.generated_tokens, 2);
+        assert_eq!(metrics.done_reason.as_deref(), Some("stop"));
     }
 
     #[tokio::test]

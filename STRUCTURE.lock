@@ -34,6 +34,9 @@ crates
 crates/ai-engine
 crates/ai-engine/examples
 crates/ai-engine/src
+crates/ai-engine/src/providers
+crates/ai-engine/src/providers/cloud
+crates/ai-engine/src/providers/ollama
 crates/assistant-core
 crates/assistant-core/src
 crates/computer-agent

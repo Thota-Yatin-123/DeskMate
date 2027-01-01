@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use deskmate_ai_engine::{OllamaClient, OllamaConfig};
+use deskmate_ai_engine::{OllamaClient, OllamaConfig, OllamaProvider};
 use tauri::{AppHandle, Manager, RunEvent, State};
 
 use crate::{assistant::Assistant, config::Config, listener::Control, runtime::Shared};
@@ -155,7 +155,9 @@ fn main() {
             let shared = Arc::new(Shared::default());
             let speech =
                 speech::start(app.handle().clone(), Arc::clone(&shared), config.tts_dir.clone())?;
-            let assistant = Assistant { client, model: config.llm_model.clone(), speech, shared };
+            let provider = Arc::new(OllamaProvider::new(client.clone()));
+            let assistant =
+                Assistant { client, provider, model: config.llm_model.clone(), speech, shared };
 
             assistant.health_check(app.handle().clone());
             app.manage(App { assistant, config, listener: Mutex::new(None) });

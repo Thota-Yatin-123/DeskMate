@@ -26,10 +26,8 @@ pub fn assistant_error(app: &AppHandle, error: &str) {
 
 /// The sentence now being spoken.
 pub fn caption(app: &AppHandle, turn: u64, text: &str, duration_ms: u64) {
-    let _ = app.emit(
-        "speech-caption",
-        json!({ "turn": turn, "text": text, "duration_ms": duration_ms }),
-    );
+    let _ = app
+        .emit("speech-caption", json!({ "turn": turn, "text": text, "duration_ms": duration_ms }));
 }
 
 /// Microphone loudness from 0 to 1, sent only while recording.
